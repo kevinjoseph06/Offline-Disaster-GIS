@@ -1,4 +1,4 @@
-
+from backend.gis import get_road_network_summary
 from fastapi import FastAPI
 from datetime import datetime, timezone
 
@@ -39,3 +39,6 @@ def project_information():
             "Resource Management"
         ]
     }
+@app.get("/gis/wayanad/summary")
+def wayanad_gis_summary():
+    return get_road_network_summary()
