@@ -163,10 +163,52 @@ function drawEndpointPins() {
         `${state.end.lat.toFixed(4)}, ${state.end.lon.toFixed(4)} (${state.end.label})`;
 }
 
-/* ---------------- INITIAL GIS DATA ---------------- */
+/* ---------------- INITIAL GIS DATA & REGION SWITCHING ---------------- */
 
-async function loadStaticGis() {
-    showStatusBanner("Loading Wayanad offline GIS dataset...");
+async function loadRegionSelector() {
+    const data = await apiJson("/api/system/region");
+    const sel = document.getElementById("select-region");
+    sel.innerHTML = "";
+    (data.regions || []).forEach((r) => {
+        const label = r.available
+            ? `${r.region_name} (${r.country})`
+            : `${r.region_name} (${r.country}) — not downloaded`;
+        const opt = new Option(label, r.id);
+        opt.disabled = !r.available;
+        sel.add(opt);
+    });
+    sel.value = data.active_region.id;
+    document.getElementById("hdr-subtitle").textContent =
+        `${data.active_region.region_name} Edge Decision Support · Confidence & Time-Aware Routing`;
+    return data.active_region;
+}
+
+document.getElementById("select-region").addEventListener("change", async (e) => {
+    const rid = e.target.value;
+    try {
+        showStatusBanner(`Switching active region to ${rid}...`);
+        const res = await apiJson("/api/system/region", {
+            method: "POST",
+            body: JSON.stringify({ region_id: rid }),
+        });
+        document.getElementById("hdr-subtitle").textContent =
+            `${res.active_region.region_name} Edge Decision Support · Confidence & Time-Aware Routing`;
+        layers.boundary.clearLayers();
+        layers.roads.clearLayers();
+        layers.towns.clearLayers();
+        layers.routes.clearLayers();
+        document.getElementById("compare-cards").style.display = "none";
+        await loadStaticGis(res.active_region);
+        await refreshDynamicData();
+    } catch (err) {
+        showStatusBanner(err.message, true);
+        await loadRegionSelector();
+    }
+});
+
+async function loadStaticGis(activeRegion = null) {
+    const regionLabel = activeRegion ? activeRegion.region_name : "region";
+    showStatusBanner(`Loading ${regionLabel} offline GIS dataset...`);
     const [boundaryData, roadsData, townsData] = await Promise.all([
         apiJson("/api/map/boundary"),
         apiJson("/api/map/roads"),
@@ -248,8 +290,12 @@ async function loadStaticGis() {
         }).addTo(layers.towns);
     });
 
-    startSel.value = "kalpetta";
-    endSel.value = "meppadi";
+    if (state.towns.length >= 2) {
+        startSel.value = state.towns[0].id;
+        endSel.value = state.towns[1].id;
+        state.start = { lat: state.towns[0].lat, lon: state.towns[0].lon, label: state.towns[0].name };
+        state.end = { lat: state.towns[1].lat, lon: state.towns[1].lon, label: state.towns[1].name };
+    }
 
     startSel.addEventListener("change", () => {
         const t = state.towns.find((x) => x.id === startSel.value);
@@ -268,7 +314,7 @@ async function loadStaticGis() {
 
     map.fitBounds(boundaryLayer.getBounds(), { padding: [20, 20] });
     drawEndpointPins();
-    showStatusBanner("Wayanad offline GIS loaded.");
+    showStatusBanner(`${regionLabel} offline GIS loaded.`);
 }
 
 window.__pickStart = (lat, lon, label) => {
@@ -698,15 +744,17 @@ function updateLoraByteCounter() {
 loraPayloadInput.addEventListener("input", updateLoraByteCounter);
 updateLoraByteCounter();
 
+let loraSimSeq = 101;
 document.querySelectorAll("[data-lora-preset]").forEach((btn) => {
     btn.addEventListener("click", () => {
+        loraSimSeq += 1;
         const p = btn.dataset.loraPreset;
         if (p === "landslide") {
-            loraPayloadInput.value = "H|LORA-01|11.5822,76.1049|LS|C|0.92|1|Mudslide";
+            loraPayloadInput.value = `H|LORA-01|${loraSimSeq}|11.5822,76.1049|LS|C|0.92|1|Mudslide`;
         } else if (p === "rumor") {
-            loraPayloadInput.value = "H|LORA-04|11.6511,76.1413|FL|M|0.30|1|Unverified";
+            loraPayloadInput.value = `H|LORA-04|${loraSimSeq}|11.5885,76.0967|FL|M|0.30|1|Unverified`;
         } else if (p === "shelter") {
-            loraPayloadInput.value = "S|LORA-02|SH-MEP-02|275/280|N|LAL";
+            loraPayloadInput.value = `S|LORA-02|${loraSimSeq}|SH-MEP-02|275/280|N|LAL`;
         }
         updateLoraByteCounter();
     });
@@ -715,7 +763,7 @@ document.querySelectorAll("[data-lora-preset]").forEach((btn) => {
 document.getElementById("lora-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     try {
-        await apiJson("/api/lora/ingest", {
+        const res = await apiJson("/api/lora/ingest", {
             method: "POST",
             body: JSON.stringify({
                 raw_payload: loraPayloadInput.value,
@@ -724,7 +772,11 @@ document.getElementById("lora-form").addEventListener("submit", async (e) => {
             }),
         });
         await refreshDynamicData();
-        showStatusBanner("LoRa packet decoded and applied to local DB.");
+        showStatusBanner(
+            res.duplicate
+                ? "Duplicate LoRa packet detected and ignored by sync engine."
+                : "LoRa packet decoded and applied to local DB."
+        );
     } catch (err) {
         showStatusBanner("LoRa error: " + err.message, true);
     }
@@ -741,8 +793,11 @@ function renderLoRaFeed(packets) {
             (p) => `
         <div class="item-card">
             <div class="item-card-header">
-                <span class="item-title">${esc(p.source_node)} · ${esc(p.message_type)}</span>
-                <span class="badge lora">${p.payload_bytes}B</span>
+                <span class="item-title">${esc(p.source_node)} ${p.seq != null ? `#${p.seq}` : ""} · ${esc(p.message_type)}</span>
+                <div>
+                    ${p.delivery_status === "duplicate_ignored" ? '<span class="badge duplicate">DUP IGNORED</span>' : ""}
+                    <span class="badge lora">${p.payload_bytes}B</span>
+                </div>
             </div>
             <div class="mono">${esc(p.raw_payload)}</div>
             <div class="muted-text" style="margin-top:5px;">
@@ -784,7 +839,7 @@ document.getElementById("btn-serial-connect").addEventListener("click", async ()
 
 document.getElementById("btn-run-benchmark").addEventListener("click", async () => {
     const out = document.getElementById("benchmark-output");
-    out.innerHTML = `<div class="callout">Running 5 Wayanad routing scenarios...</div>`;
+    out.innerHTML = `<div class="callout">Running 5 routing scenarios on active region...</div>`;
     const res = await apiJson(`/api/experiments/benchmark?decay_lambda=${state.decayLambda}`);
     state.lastBenchmark = res;
     document.getElementById("btn-export-benchmark").disabled = false;
@@ -803,6 +858,7 @@ document.getElementById("btn-run-benchmark").addEventListener("click", async () 
 
     out.innerHTML = `
         <div class="callout">
+            <strong>${esc(res.region.name)}</strong> (${res.region.nodes.toLocaleString()} nodes · ${res.hardware_profile.dataset_storage_mb} MB)<br>
             Avg Compute — Binary: <strong>${res.avg_binary_compute_ms} ms</strong> |
             Proposed: <strong>${res.avg_proposed_compute_ms} ms</strong> (λ=${res.decay_lambda})
         </div>
@@ -813,12 +869,40 @@ document.getElementById("btn-run-benchmark").addEventListener("click", async () 
     `;
 });
 
+document.getElementById("btn-run-multiregion").addEventListener("click", async () => {
+    const out = document.getElementById("benchmark-output");
+    out.innerHTML = `<div class="callout">Running multi-region comparative benchmark...</div>`;
+    const res = await apiJson(`/api/experiments/benchmark?decay_lambda=${state.decayLambda}&multi_region=true`);
+    state.lastBenchmark = res;
+    document.getElementById("btn-export-benchmark").disabled = false;
+
+    const rows = (res.comparison_table || [])
+        .map(
+            (r) => `
+        <tr>
+            <td><strong>${esc(r.region_name)}</strong><br><span class="muted-text">${esc(r.country)}</span></td>
+            <td>${r.graph_nodes.toLocaleString()} / ${r.graph_edges.toLocaleString()}</td>
+            <td>${r.dataset_storage_mb} MB</td>
+            <td>${r.avg_binary_compute_ms} / ${r.avg_proposed_compute_ms} ms</td>
+        </tr>`
+        )
+        .join("");
+
+    out.innerHTML = `
+        <div class="callout">Evaluated <strong>${res.regions_evaluated}</strong> region(s) (λ=${res.decay_lambda}).</div>
+        <table class="bench-table">
+            <thead><tr><th>Region</th><th>Nodes / Edges</th><th>Storage</th><th>Avg A / B</th></tr></thead>
+            <tbody>${rows}</tbody>
+        </table>
+    `;
+});
+
 document.getElementById("btn-export-benchmark").addEventListener("click", () => {
     if (!state.lastBenchmark) return;
     const blob = new Blob([JSON.stringify(state.lastBenchmark, null, 2)], { type: "application/json" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
-    a.download = "wayanad_o3_benchmark.json";
+    a.download = "offline_disaster_gis_benchmark.json";
     a.click();
 });
 
@@ -858,7 +942,8 @@ document.getElementById("btn-close-wifi").addEventListener("click", () => {
 
 async function init() {
     try {
-        await loadStaticGis();
+        const activeRegion = await loadRegionSelector();
+        await loadStaticGis(activeRegion);
         await refreshDynamicData();
         await refreshSerialStatus();
     } catch (err) {

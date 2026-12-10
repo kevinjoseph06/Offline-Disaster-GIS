@@ -17,6 +17,7 @@
 #define LORA_FREQ 433E6
 
 const char* NODE_ID = "LORA-01";
+unsigned long seqCounter = 1;
 unsigned long lastSendMs = 0;
 const unsigned long INTERVAL_MS = 15000;
 
@@ -56,10 +57,10 @@ void loop() {
     }
   }
 
-  // Periodic demo telemetry beacon (Kalpetta-Meppadi landslide sample)
+  // Periodic demo telemetry beacon (Kalpetta-Meppadi landslide sample with sequence counter)
   if (millis() - lastSendMs >= INTERVAL_MS) {
     lastSendMs = millis();
-    String pkt = String("H|") + NODE_ID + "|11.5822,76.1049|LS|C|0.92|1|Mudslide";
+    String pkt = String("H|") + NODE_ID + "|" + String(seqCounter++) + "|11.5822,76.1049|LS|C|0.92|1|Mudslide";
     sendCompactPacket(pkt);
   }
 }

@@ -1,53 +1,115 @@
 """
-Automated evaluation and benchmark suite for Objective O3:
+Automated evaluation and benchmark suite for Objective O3 & Multi-Region Validation:
 Compare Approach A (Binary Blocked/Unblocked Routing) against Approach B
 (Confidence-Weighted, Time-Decaying Hazard Routing with Conservative Safety Rules)
-under fresh, stale, uncertain, and high-consequence hazard scenarios.
+across any configured RegionProfile, plus hardware/storage evaluation profile.
 """
 
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Dict, List
 
 from .db import utc_now_iso
-from .routing import WayanadRoutingEngine
+from .routing import RoutingEngine
+
+
+def _region_storage_mb(engine: RoutingEngine) -> float:
+    total_bytes = 0
+    for path in (
+        engine.region.boundary_path,
+        engine.region.roads_gpkg_path,
+        engine.region.graphml_path,
+    ):
+        if Path(path).exists():
+            total_bytes += Path(path).stat().st_size
+    return round(total_bytes / (1024 * 1024), 2)
+
+
+def get_hardware_profile(engine: RoutingEngine) -> Dict[str, Any]:
+    """
+    Return hardware evaluation profile & BOM template.
+    Physical measurements (BOM pricing, Pi RAM/boot time, LoRa LOS/NLOS range)
+    remain null until recorded from real hardware tests.
+    """
+    return {
+        "target_edge_sbc": "Raspberry Pi 4 / 5 (or Laptop prototype)",
+        "dataset_storage_mb": _region_storage_mb(engine),
+        "bom_inr_measured": {
+            "edge_sbc_pi": None,
+            "sd_card_32gb": None,
+            "esp32_lora_pair": None,
+            "total_bom": None,
+            "note": "Fill actual invoice values in docs/hardware_evaluation.md after purchase.",
+        },
+        "field_metrics_measured": {
+            "pi_boot_time_sec": None,
+            "lora_los_range_m": None,
+            "lora_nlos_range_m": None,
+            "packet_delivery_rate_pct": None,
+        },
+    }
 
 
 def run_benchmark_suite(
-    engine: WayanadRoutingEngine,
+    engine: RoutingEngine,
     decay_lambda: float = 0.12,
 ) -> Dict[str, Any]:
-    """Execute 5 standardized Wayanad evaluation scenarios and aggregate metrics."""
-
-    # Pre-compute unblocked corridors so hazards are placed directly on real path segments
-    corridors = {
-        "kal_mep": (11.6085, 76.0830, 11.5553, 76.1350, "Kalpetta -> Meppadi"),
-        "kal_sby": (11.6085, 76.0830, 11.6634, 76.2633, "Kalpetta -> Sulthan Bathery"),
-        "kal_pan": (11.6085, 76.0830, 11.7375, 76.0772, "Kalpetta -> Panamaram"),
-        "vyt_mep": (11.5517, 76.0403, 11.5553, 76.1350, "Vythiri -> Meppadi"),
-    }
+    """Execute 5 standardized disaster scenarios on the engine's active region."""
+    corridors = engine.region.benchmark_corridors
 
     midpoints: Dict[str, Dict[str, Any]] = {}
+    detour_bypass: Dict[str, Any] | None = None
+
     for key, (slat, slon, elat, elon, _) in corridors.items():
         base = engine.compare_routes(slat, slon, elat, elon, [])
+        if not base["approach_b_proposed"]["found"]:
+            continue
         coords = base["approach_b_proposed"]["geojson"]["geometry"]["coordinates"]
-        idx = int(len(coords) * (0.67 if key == "kal_sby" else 0.50))
-        mid = coords[idx]
+        idx = int(len(coords) * (0.67 if key == "secondary" else 0.50))
+        mid = coords[min(idx, len(coords) - 1)]
         midpoints[key] = engine.snap_edge(mid[1], mid[0])
 
-    detour_bypass = engine.snap_edge(11.5885, 76.0967)
+    # For SCEN-05 multi-hazard, find a detour segment along the primary detour if available
+    if "primary" in midpoints:
+        p_slat, p_slon, p_elat, p_elon, _ = corridors["primary"]
+        detour_res = engine.compare_routes(
+            p_slat,
+            p_slon,
+            p_elat,
+            p_elon,
+            [
+                {
+                    **midpoints["primary"],
+                    "id": "TMP-PRIMARY",
+                    "hazard_type": "landslide",
+                    "severity": "critical",
+                    "confidence": 0.95,
+                    "is_blocked": 1,
+                    "reported_at": utc_now_iso(offset_hours=-0.2),
+                    "status": "active",
+                }
+            ],
+        )
+        if detour_res["approach_a_binary"]["found"]:
+            d_coords = detour_res["approach_a_binary"]["geojson"]["geometry"]["coordinates"]
+            d_pt = d_coords[int(len(d_coords) * 0.35)]
+            detour_bypass = engine.snap_edge(d_pt[1], d_pt[0])
+
+    if detour_bypass is None:
+        detour_bypass = midpoints.get("secondary") or midpoints.get("primary")
 
     scenarios: List[Dict[str, Any]] = [
         {
             "id": "SCEN-01",
             "name": "Fresh Confirmed Landslide",
-            "corridor_key": "kal_mep",
-            "description": "High-confidence (0.95) recent (0.2h) landslide on primary Kalpetta-Meppadi hill road.",
+            "corridor_key": "primary",
+            "description": "High-confidence (0.95) recent (0.2h) blockage on primary corridor.",
             "hazards": [
                 {
                     "id": "BM-01",
-                    **midpoints["kal_mep"],
+                    **midpoints["primary"],
                     "hazard_type": "landslide",
                     "severity": "critical",
                     "confidence": 0.95,
@@ -60,12 +122,12 @@ def run_benchmark_suite(
         {
             "id": "SCEN-02",
             "name": "Stale Unverified Report (18h Old)",
-            "corridor_key": "kal_sby",
-            "description": "Low-confidence (0.40) flood report aged 18 hours on Kalpetta-Sulthan Bathery corridor.",
+            "corridor_key": "secondary",
+            "description": "Low-confidence (0.40) flood report aged 18 hours on secondary corridor.",
             "hazards": [
                 {
                     "id": "BM-02",
-                    **midpoints["kal_sby"],
+                    **midpoints["secondary"],
                     "hazard_type": "flood",
                     "severity": "medium",
                     "confidence": 0.40,
@@ -78,12 +140,12 @@ def run_benchmark_suite(
         {
             "id": "SCEN-03",
             "name": "Low-Confidence Rumor (c=0.25)",
-            "corridor_key": "vyt_mep",
-            "description": "Unverified low-confidence (0.25, 4h old) debris report on Vythiri-Meppadi link.",
+            "corridor_key": "bypass",
+            "description": "Unverified low-confidence (0.25, 4h old) debris report on bypass link.",
             "hazards": [
                 {
                     "id": "BM-03",
-                    **midpoints["vyt_mep"],
+                    **midpoints["bypass"],
                     "hazard_type": "debris",
                     "severity": "low",
                     "confidence": 0.25,
@@ -96,12 +158,12 @@ def run_benchmark_suite(
         {
             "id": "SCEN-04",
             "name": "High-Consequence Bridge Collapse (Safety Rule)",
-            "corridor_key": "kal_pan",
+            "corridor_key": "river",
             "description": "14h-old bridge collapse (c=0.85); conservative safety rule keeps road blocked.",
             "hazards": [
                 {
                     "id": "BM-04",
-                    **midpoints["kal_pan"],
+                    **midpoints["river"],
                     "hazard_type": "bridge_collapse",
                     "severity": "critical",
                     "confidence": 0.85,
@@ -114,12 +176,12 @@ def run_benchmark_suite(
         {
             "id": "SCEN-05",
             "name": "Multi-Hazard Uncertain Corridor",
-            "corridor_key": "kal_mep",
-            "description": "Fresh landslide on primary Kalpetta-Meppadi road + stale flood rumor on alternate link.",
+            "corridor_key": "primary",
+            "description": "Fresh landslide on primary corridor + stale flood rumor on alternate link.",
             "hazards": [
                 {
                     "id": "BM-05A",
-                    **midpoints["kal_mep"],
+                    **midpoints["primary"],
                     "hazard_type": "landslide",
                     "severity": "critical",
                     "confidence": 0.92,
@@ -187,9 +249,45 @@ def run_benchmark_suite(
 
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(),
+        "region": {
+            "id": engine.region.id,
+            "name": engine.region.region_name,
+            "country": engine.region.country,
+            "nodes": engine.graph.number_of_nodes(),
+            "edges": engine.graph.number_of_edges(),
+        },
         "decay_lambda": decay_lambda,
         "scenario_count": len(results),
         "avg_binary_compute_ms": round(sum(a_times) / len(a_times), 2) if a_times else 0.0,
         "avg_proposed_compute_ms": round(sum(b_times) / len(b_times), 2) if b_times else 0.0,
+        "hardware_profile": get_hardware_profile(engine),
         "scenarios": results,
+    }
+
+
+def run_multi_region_benchmark(
+    engines: List[RoutingEngine],
+    decay_lambda: float = 0.12,
+) -> Dict[str, Any]:
+    """Run O3 benchmarks across multiple loaded regions for cross-region comparative evaluation."""
+    region_reports = [run_benchmark_suite(eng, decay_lambda=decay_lambda) for eng in engines]
+    summary_table = [
+        {
+            "region_id": r["region"]["id"],
+            "region_name": r["region"]["name"],
+            "country": r["region"]["country"],
+            "graph_nodes": r["region"]["nodes"],
+            "graph_edges": r["region"]["edges"],
+            "dataset_storage_mb": r["hardware_profile"]["dataset_storage_mb"],
+            "avg_binary_compute_ms": r["avg_binary_compute_ms"],
+            "avg_proposed_compute_ms": r["avg_proposed_compute_ms"],
+        }
+        for r in region_reports
+    ]
+    return {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "decay_lambda": decay_lambda,
+        "regions_evaluated": len(region_reports),
+        "comparison_table": summary_table,
+        "reports": region_reports,
     }

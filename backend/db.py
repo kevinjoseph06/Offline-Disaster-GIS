@@ -16,7 +16,9 @@ import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, List, Optional
+
+from .config import RegionProfile, get_region_profile
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
@@ -42,8 +44,8 @@ def get_conn():
         conn.close()
 
 
-def init_db(seed_defaults: bool = True) -> None:
-    """Create database tables if needed and seed baseline Wayanad shelters/resources."""
+def init_db(seed_defaults: bool = True, region_id: Optional[str] = None) -> None:
+    """Create database tables if needed and seed baseline region shelters/resources."""
     with get_conn() as conn:
         conn.executescript(
             """
@@ -100,6 +102,8 @@ def init_db(seed_defaults: bool = True) -> None:
                 id TEXT PRIMARY KEY,
                 packet_id TEXT NOT NULL,
                 source_node TEXT NOT NULL,
+                seq INTEGER,
+                dedup_key TEXT,
                 rssi INTEGER DEFAULT -85,
                 snr REAL DEFAULT 7.5,
                 message_type TEXT NOT NULL,
@@ -112,179 +116,38 @@ def init_db(seed_defaults: bool = True) -> None:
             );
             """
         )
+        # Safe forward-migration for pre-existing databases lacking seq / dedup_key
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(field_updates)").fetchall()}
+        if "seq" not in cols:
+            conn.execute("ALTER TABLE field_updates ADD COLUMN seq INTEGER")
+        if "dedup_key" not in cols:
+            conn.execute("ALTER TABLE field_updates ADD COLUMN dedup_key TEXT")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_field_updates_dedup ON field_updates(dedup_key, received_at)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_field_updates_node_seq ON field_updates(source_node, seq)"
+        )
 
     if seed_defaults:
-        ensure_baseline_shelters_and_resources()
+        ensure_baseline_shelters_and_resources(region_id=region_id)
 
 
-DEFAULT_SHELTERS: List[Dict[str, Any]] = [
-    {
-        "id": "SH-KAL-01",
-        "name": "SKMJ Higher Secondary School Camp",
-        "location_name": "Kalpetta",
-        "lat": 11.6102,
-        "lon": 76.0835,
-        "capacity": 350,
-        "occupancy": 145,
-        "status": "open",
-        "supplies_food": "adequate",
-        "supplies_water": "adequate",
-        "supplies_medical": "adequate",
-        "contact": "Kalpetta Control Room",
-    },
-    {
-        "id": "SH-MEP-02",
-        "name": "St. Joseph's UP School Relief Camp",
-        "location_name": "Meppadi",
-        "lat": 11.5568,
-        "lon": 76.1346,
-        "capacity": 280,
-        "occupancy": 238,
-        "status": "near_full",
-        "supplies_food": "low",
-        "supplies_water": "adequate",
-        "supplies_medical": "low",
-        "contact": "Meppadi Nodal Officer",
-    },
-    {
-        "id": "SH-VYT-03",
-        "name": "Vythiri Taluk Community Shelter",
-        "location_name": "Vythiri",
-        "lat": 11.5522,
-        "lon": 76.0408,
-        "capacity": 200,
-        "occupancy": 74,
-        "status": "open",
-        "supplies_food": "adequate",
-        "supplies_water": "adequate",
-        "supplies_medical": "adequate",
-        "contact": "Vythiri Panchayat Desk",
-    },
-    {
-        "id": "SH-SBY-04",
-        "name": "St. Mary's College Relief Center",
-        "location_name": "Sulthan Bathery",
-        "lat": 11.6648,
-        "lon": 76.2612,
-        "capacity": 450,
-        "occupancy": 120,
-        "status": "open",
-        "supplies_food": "adequate",
-        "supplies_water": "adequate",
-        "supplies_medical": "adequate",
-        "contact": "Bathery Taluk Office",
-    },
-    {
-        "id": "SH-MND-05",
-        "name": "Govt. Vocational HSS Shelter",
-        "location_name": "Mananthavady",
-        "lat": 11.8005,
-        "lon": 76.0061,
-        "capacity": 300,
-        "occupancy": 92,
-        "status": "open",
-        "supplies_food": "adequate",
-        "supplies_water": "adequate",
-        "supplies_medical": "adequate",
-        "contact": "Mananthavady Revenue Desk",
-    },
-    {
-        "id": "SH-PAN-06",
-        "name": "Panamaram Town Hall Camp",
-        "location_name": "Panamaram",
-        "lat": 11.7379,
-        "lon": 76.0785,
-        "capacity": 180,
-        "occupancy": 180,
-        "status": "full",
-        "supplies_food": "low",
-        "supplies_water": "low",
-        "supplies_medical": "critical",
-        "contact": "Panamaram Relief Desk",
-    },
-]
-
-DEFAULT_RESOURCES: List[Dict[str, Any]] = [
-    {
-        "id": "RES-HSP-01",
-        "name": "Wayanad District Hospital",
-        "category": "hospital",
-        "location_name": "Mananthavady",
-        "lat": 11.8023,
-        "lon": 76.0029,
-        "status": "operational",
-        "inventory_summary": "Trauma unit, 48 emergency beds, oxygen bank",
-    },
-    {
-        "id": "RES-HSP-02",
-        "name": "DM WIMS Medical College Hospital",
-        "category": "hospital",
-        "location_name": "Meppadi",
-        "lat": 11.5594,
-        "lon": 76.1182,
-        "status": "operational",
-        "inventory_summary": "ICU active, 4 ambulances, emergency triage",
-    },
-    {
-        "id": "RES-HSP-03",
-        "name": "General Hospital Kalpetta",
-        "category": "hospital",
-        "location_name": "Kalpetta",
-        "lat": 11.6079,
-        "lon": 76.0858,
-        "status": "operational",
-        "inventory_summary": "24x7 emergency, blood bank, surgical unit",
-    },
-    {
-        "id": "RES-DEP-04",
-        "name": "District Civil Supplies & Relief Depot",
-        "category": "relief_depot",
-        "location_name": "Kalpetta",
-        "lat": 11.6134,
-        "lon": 76.0811,
-        "status": "operational",
-        "inventory_summary": "1,400 food kits, 8,000L potable water, tarpaulins",
-    },
-    {
-        "id": "RES-FIR-05",
-        "name": "Kalpetta Fire & Rescue Station",
-        "category": "fire_station",
-        "location_name": "Kalpetta",
-        "lat": 11.6042,
-        "lon": 76.0884,
-        "status": "operational",
-        "inventory_summary": "2 rescue tenders, hydraulic cutters, boats",
-    },
-    {
-        "id": "RES-DEP-06",
-        "name": "Sulthan Bathery Forward Logistics Hub",
-        "category": "relief_depot",
-        "location_name": "Sulthan Bathery",
-        "lat": 11.6621,
-        "lon": 76.2654,
-        "status": "operational",
-        "inventory_summary": "Generators, medical packs, dry rations",
-    },
-    {
-        "id": "RES-HLP-07",
-        "name": "SKMJ Ground Emergency Helipad",
-        "category": "helipad",
-        "location_name": "Kalpetta",
-        "lat": 11.6114,
-        "lon": 76.0846,
-        "status": "operational",
-        "inventory_summary": "Cleared daylight landing zone",
-    },
-]
-
-
-def ensure_baseline_shelters_and_resources() -> None:
-    """Seed baseline Wayanad shelters and resources only if those tables are empty."""
+def ensure_baseline_shelters_and_resources(
+    region_id: Optional[str] = None,
+    force_replace: bool = False,
+) -> None:
+    """Seed baseline shelters and resources from the active RegionProfile."""
+    profile: RegionProfile = get_region_profile(region_id)
     now = utc_now_iso()
     with get_conn() as conn:
+        if force_replace:
+            conn.execute("DELETE FROM shelters")
+            conn.execute("DELETE FROM resources")
+
         shelter_count = conn.execute("SELECT COUNT(*) FROM shelters").fetchone()[0]
         if shelter_count == 0:
-            for item in DEFAULT_SHELTERS:
+            for item in profile.default_shelters:
                 conn.execute(
                     """
                     INSERT INTO shelters (
@@ -312,7 +175,7 @@ def ensure_baseline_shelters_and_resources() -> None:
 
         res_count = conn.execute("SELECT COUNT(*) FROM resources").fetchone()[0]
         if res_count == 0:
-            for item in DEFAULT_RESOURCES:
+            for item in profile.default_resources:
                 conn.execute(
                     """
                     INSERT INTO resources (
@@ -511,6 +374,38 @@ def update_resource(resource_id: str, updates: Dict[str, Any]) -> Optional[Dict[
     return dict(row) if row else None
 
 
+def is_duplicate_packet(dedup_key: str, window_seconds: int = 300) -> bool:
+    """Return True if a packet with the same dedup_key was received within window_seconds."""
+    if not dedup_key:
+        return False
+    cutoff = (datetime.now(timezone.utc) - timedelta(seconds=window_seconds)).isoformat()
+    with get_conn() as conn:
+        row = conn.execute(
+            """
+            SELECT 1 FROM field_updates
+            WHERE dedup_key = ? AND delivery_status != 'duplicate_ignored' AND received_at >= ?
+            LIMIT 1
+            """,
+            (dedup_key, cutoff),
+        ).fetchone()
+    return row is not None
+
+
+def get_last_seq_for_node(source_node: str) -> Optional[int]:
+    """Return the highest applied sequence number seen from source_node, or None."""
+    with get_conn() as conn:
+        row = conn.execute(
+            """
+            SELECT MAX(seq) AS max_seq FROM field_updates
+            WHERE source_node = ? AND seq IS NOT NULL AND delivery_status != 'duplicate_ignored'
+            """,
+            (source_node,),
+        ).fetchone()
+    if row and row["max_seq"] is not None:
+        return int(row["max_seq"])
+    return None
+
+
 def log_field_update(entry: Dict[str, Any]) -> Dict[str, Any]:
     now = utc_now_iso()
     rec_id = entry.get("id") or f"PKT-{uuid.uuid4().hex[:8].upper()}"
@@ -521,15 +416,17 @@ def log_field_update(entry: Dict[str, Any]) -> Dict[str, Any]:
         conn.execute(
             """
             INSERT INTO field_updates (
-                id, packet_id, source_node, rssi, snr, message_type,
+                id, packet_id, source_node, seq, dedup_key, rssi, snr, message_type,
                 raw_payload, payload_bytes, parsed_json, delivery_status,
                 latency_ms, received_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 rec_id,
                 entry.get("packet_id", rec_id),
                 entry.get("source_node", "LORA-01"),
+                entry.get("seq"),
+                entry.get("dedup_key"),
                 int(entry.get("rssi", -86)),
                 float(entry.get("snr", 7.2)),
                 entry.get("message_type", "HAZARD"),
@@ -562,79 +459,61 @@ def list_field_updates(limit: int = 50) -> List[Dict[str, Any]]:
     return result
 
 
-def reset_all_dynamic_data() -> None:
-    """Clear hazards and telemetry logs, and restore baseline shelters/resources."""
+def reset_all_dynamic_data(region_id: Optional[str] = None) -> None:
+    """Clear hazards and telemetry logs, and restore baseline shelters/resources for region."""
     with get_conn() as conn:
         conn.execute("DELETE FROM hazards")
         conn.execute("DELETE FROM field_updates")
         conn.execute("DELETE FROM shelters")
         conn.execute("DELETE FROM resources")
-    ensure_baseline_shelters_and_resources()
+    ensure_baseline_shelters_and_resources(region_id=region_id, force_replace=True)
 
 
-def seed_sample_disaster_scenario(edge_snapper) -> List[Dict[str, Any]]:
+def seed_sample_disaster_scenario(edge_snapper, region_id: Optional[str] = None) -> List[Dict[str, Any]]:
     """
-    Populate a realistic Wayanad monsoon/landslide scenario demonstrating:
-    1. Fresh high-confidence landslide blocking primary Kalpetta->Meppadi corridor
-    2. Stale (18h old) low-confidence flood report on alternative bypass road
-    3. Medium-age uncertain debris report near Vythiri
-    4. Critical bridge collapse near Panamaram (triggers conservative safety rule!)
+    Populate a realistic disaster scenario for the active region (e.g. Wayanad
+    or auto-generated corridor hazards for other regions).
     """
-    reset_all_dynamic_data()
-    scenario_specs = [
-        {
-            "id": "HZ-DEMO-01",
-            "lat": 11.5822,
-            "lon": 76.1049,
-            "hazard_type": "landslide",
-            "severity": "critical",
-            "confidence": 0.94,
-            "is_blocked": 1,
-            "source": "lora",
-            "node_id": "LORA-MEP-01",
-            "notes": "Fresh landslide mudflow across main Kalpetta-Meppadi hill road (verified by field team)",
-            "reported_at": utc_now_iso(offset_hours=-0.3),
-        },
-        {
-            "id": "HZ-DEMO-02",
-            "lat": 11.5885,
-            "lon": 76.0967,
-            "hazard_type": "flood",
-            "severity": "medium",
-            "confidence": 0.35,
-            "is_blocked": 1,
-            "source": "lora",
-            "node_id": "LORA-AMB-03",
-            "notes": "Stale 18h-old unverified waterlogging rumor on Kalpetta-Meppadi bypass",
-            "reported_at": utc_now_iso(offset_hours=-18.0),
-        },
-        {
-            "id": "HZ-DEMO-03",
-            "lat": 11.5642,
-            "lon": 76.0680,
-            "hazard_type": "fallen_tree",
-            "severity": "low",
-            "confidence": 0.45,
-            "is_blocked": 1,
-            "source": "ui",
-            "node_id": "LOCAL-UI",
-            "notes": "Partial tree branch obstruction reported 7h ago on Vythiri-Kalpetta stretch",
-            "reported_at": utc_now_iso(offset_hours=-7.0),
-        },
-        {
-            "id": "HZ-DEMO-04",
-            "lat": 11.6671,
-            "lon": 76.0809,
-            "hazard_type": "bridge_collapse",
-            "severity": "critical",
-            "confidence": 0.85,
-            "is_blocked": 1,
-            "source": "lora",
-            "node_id": "LORA-PAN-02",
-            "notes": "Structural bridge washout on Mananthavady-Kalpetta road (conservative safety floor enforced)",
-            "reported_at": utc_now_iso(offset_hours=-14.0),
-        },
-    ]
+    profile = get_region_profile(region_id)
+    reset_all_dynamic_data(region_id=profile.id)
+
+    if profile.demo_hazards:
+        scenario_specs = [
+            {
+                "id": h["id"],
+                "lat": h["lat"],
+                "lon": h["lon"],
+                "hazard_type": h["hazard_type"],
+                "severity": h["severity"],
+                "confidence": h["confidence"],
+                "is_blocked": h["is_blocked"],
+                "source": h["source"],
+                "node_id": h["node_id"],
+                "notes": h["notes"],
+                "reported_at": utc_now_iso(offset_hours=-float(h.get("age_hours", 0.0))),
+            }
+            for h in profile.demo_hazards
+        ]
+    else:
+        # Generic demo scenario derived from the region's primary corridor
+        slat, slon, elat, elon, label = profile.benchmark_corridors["primary"]
+        mid_lat = 0.5 * (slat + elat)
+        mid_lon = 0.5 * (slon + elon)
+        scenario_specs = [
+            {
+                "id": f"HZ-{profile.id.upper()}-01",
+                "lat": mid_lat,
+                "lon": mid_lon,
+                "hazard_type": "flood",
+                "severity": "critical",
+                "confidence": 0.92,
+                "is_blocked": 1,
+                "source": "lora",
+                "node_id": "LORA-01",
+                "notes": f"Confirmed blockage along {label}",
+                "reported_at": utc_now_iso(offset_hours=-0.3),
+            }
+        ]
 
     saved: List[Dict[str, Any]] = []
     for spec in scenario_specs:
@@ -648,13 +527,19 @@ def seed_sample_disaster_scenario(edge_snapper) -> List[Dict[str, Any]]:
         saved.append(upsert_hazard(spec))
 
     # Also log realistic LoRa packets corresponding to the LoRa-sourced hazards
-    for item in saved:
+    for idx, item in enumerate(saved, start=1):
         if item["source"] == "lora":
-            raw = f"H|{item['node_id']}|{item['lat']:.4f},{item['lon']:.4f}|{item['hazard_type'][:2].upper()}|{item['severity'][0].upper()}|{item['confidence']:.2f}|{item['is_blocked']}"
+            raw = (
+                f"H|{item['node_id']}|{idx}|{item['lat']:.4f},{item['lon']:.4f}|"
+                f"{item['hazard_type'][:2].upper()}|{item['severity'][0].upper()}|"
+                f"{item['confidence']:.2f}|{item['is_blocked']}"
+            )
             log_field_update(
                 {
                     "packet_id": item["id"],
                     "source_node": item["node_id"],
+                    "seq": idx,
+                    "dedup_key": f"{item['node_id']}:SEQ:{idx}",
                     "rssi": -88,
                     "snr": 6.5,
                     "message_type": "HAZARD",

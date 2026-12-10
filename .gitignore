@@ -32,3 +32,6 @@ node_modules/
 # Runtime SQLite databases
 data/*.db
 data/*.db-journal
+
+# Generated offline tile cache (recreated via scripts/download_tiles.py)
+data/maps/tiles/

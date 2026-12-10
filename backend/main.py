@@ -27,9 +27,9 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import db, evaluation, lora_codec
+from . import config, db, evaluation, lora_codec
 from .lora_serial import LoRaSerialBridge
-from .routing import WAYANAD_TOWNS, WayanadRoutingEngine, compute_effective_influence
+from .routing import RoutingEngine, compute_effective_influence
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
@@ -37,15 +37,17 @@ TILES_DIR = DATA_DIR / "maps" / "tiles"
 FRONTEND_DIR = BASE_DIR / "frontend"
 STATIC_DIR = FRONTEND_DIR / "static"
 
-_routing_engine: Optional[WayanadRoutingEngine] = None
+_active_region_id: str = config.DEFAULT_REGION_ID
+_engine_cache: Dict[str, RoutingEngine] = {}
 _serial_bridge: Optional[LoRaSerialBridge] = None
 
 
-def get_routing_engine() -> WayanadRoutingEngine:
-    global _routing_engine
-    if _routing_engine is None:
-        _routing_engine = WayanadRoutingEngine()
-    return _routing_engine
+def get_routing_engine(region_id: Optional[str] = None) -> RoutingEngine:
+    rid = (region_id or _active_region_id).strip().lower()
+    if rid not in _engine_cache:
+        profile = config.get_region_profile(rid)
+        _engine_cache[rid] = RoutingEngine(region=profile)
+    return _engine_cache[rid]
 
 
 def get_serial_bridge() -> LoRaSerialBridge:
@@ -71,12 +73,12 @@ def _detect_local_ips() -> List[str]:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    db.init_db(seed_defaults=True)
+    db.init_db(seed_defaults=True, region_id=_active_region_id)
     engine = get_routing_engine()
     get_serial_bridge()
     ips = _detect_local_ips()
     print("--------------------------------------------------")
-    print("OFFLINE DISASTER GIS — WAYANAD EDGE SERVER")
+    print(f"OFFLINE DISASTER GIS — {engine.region.region_name.upper()} EDGE SERVER")
     print(f"Road graph loaded: {engine.graph.number_of_nodes()} nodes, {engine.graph.number_of_edges()} edges")
     print("Local URL : http://127.0.0.1:8000")
     for ip in ips:
@@ -179,6 +181,10 @@ class SerialConnectRequest(BaseModel):
     baud_rate: int = 115200
 
 
+class RegionSwitchRequest(BaseModel):
+    region_id: str
+
+
 # --------------------------------------------------
 # FRONTEND & SYSTEM ENDPOINTS
 # --------------------------------------------------
@@ -202,17 +208,58 @@ def project_info():
     engine = get_routing_engine()
     return {
         "project": "Offline Disaster GIS",
-        "pilot_region": "Wayanad, Kerala, India",
+        "active_region": engine.region.id,
+        "pilot_region": f"{engine.region.region_name}, {engine.region.country}",
         "status": "Operational (Offline-First)",
         "graph_nodes": engine.graph.number_of_nodes(),
         "graph_edges": engine.graph.number_of_edges(),
         "modules": [
-            "Module 1: Offline GIS (GeoPackage + GraphML + Local Leaflet)",
+            "Module 1: Offline GIS (GeoPackage + GraphML + Local Leaflet + Local Tiles)",
             "Module 2: Local Decision-Support App (SQLite + Shelters + Resources)",
             "Module 3: Hazard-Aware Routing (Binary vs Confidence/Time-Decaying)",
-            "Module 4: LoRa Telemetry Bridge (Compact Codec + Serial + Simulator)",
-            "Module 5: O3 Evaluation & Benchmark Suite",
+            "Module 4: LoRa Telemetry Bridge (Seq-Dedup Codec + Serial + Simulator)",
+            "Module 5: Multi-Region O3 Evaluation & Hardware Benchmark Suite",
         ],
+    }
+
+
+@app.get("/api/system/region")
+def get_active_region():
+    profile = config.get_region_profile(_active_region_id)
+    return {
+        "active_region": profile.to_summary(),
+        "regions": config.list_regions(),
+    }
+
+
+@app.post("/api/system/region")
+def switch_active_region(payload: RegionSwitchRequest):
+    global _active_region_id
+    rid = payload.region_id.strip().lower()
+    try:
+        profile = config.get_region_profile(rid)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+    if not profile.is_available():
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Dataset for region '{rid}' not found on disk. "
+                f"Run 'python scripts/download_region.py --region {rid}' while online."
+            ),
+        )
+
+    _active_region_id = rid
+    engine = get_routing_engine(rid)
+    db.reset_all_dynamic_data(region_id=rid)
+    if _serial_bridge is not None:
+        _serial_bridge._edge_snapper = engine.snap_edge
+
+    return {
+        "switched": True,
+        "active_region": profile.to_summary(),
+        "regions": config.list_regions(),
     }
 
 
@@ -231,21 +278,24 @@ def network_info():
 # GIS DATA LOADING (LOCAL GEOPACKAGES)
 # --------------------------------------------------
 
-@lru_cache(maxsize=1)
-def load_boundary_geojson() -> Dict[str, Any]:
-    path = DATA_DIR / "wayanad_boundary.gpkg"
+@lru_cache(maxsize=6)
+def load_boundary_geojson(region_id: str) -> Dict[str, Any]:
+    profile = config.get_region_profile(region_id)
+    path = profile.boundary_path
     if not path.exists():
-        raise FileNotFoundError("Wayanad boundary dataset not found.")
+        raise FileNotFoundError(f"Boundary dataset not found for region '{region_id}'.")
     gdf = gpd.read_file(path)
-    gdf = gdf[["name", "geometry"]]
+    cols = [c for c in ["name", "geometry"] if c in gdf.columns]
+    gdf = gdf[cols]
     return json.loads(gdf.to_json(drop_id=True))
 
 
-@lru_cache(maxsize=1)
-def load_roads_geojson() -> Dict[str, Any]:
-    path = DATA_DIR / "wayanad_roads.gpkg"
+@lru_cache(maxsize=6)
+def load_roads_geojson(region_id: str) -> Dict[str, Any]:
+    profile = config.get_region_profile(region_id)
+    path = profile.roads_gpkg_path
     if not path.exists():
-        raise FileNotFoundError("Wayanad roads dataset not found.")
+        raise FileNotFoundError(f"Roads dataset not found for region '{region_id}'.")
     gdf = gpd.read_file(path)
     cols = [c for c in ["u", "v", "key", "highway", "name", "oneway", "length", "geometry"] if c in gdf.columns]
     gdf = gdf[cols]
@@ -253,18 +303,22 @@ def load_roads_geojson() -> Dict[str, Any]:
 
 
 @app.get("/api/map/boundary")
-def get_boundary():
-    return JSONResponse(content=load_boundary_geojson())
+def get_boundary(region: Optional[str] = Query(default=None)):
+    rid = (region or _active_region_id).strip().lower()
+    return JSONResponse(content=load_boundary_geojson(rid))
 
 
 @app.get("/api/map/roads")
-def get_roads():
-    return JSONResponse(content=load_roads_geojson())
+def get_roads(region: Optional[str] = Query(default=None)):
+    rid = (region or _active_region_id).strip().lower()
+    return JSONResponse(content=load_roads_geojson(rid))
 
 
 @app.get("/api/map/towns")
-def get_towns():
-    return {"towns": WAYANAD_TOWNS}
+def get_towns(region: Optional[str] = Query(default=None)):
+    rid = (region or _active_region_id).strip().lower()
+    profile = config.get_region_profile(rid)
+    return {"region_id": rid, "towns": profile.towns}
 
 
 @app.get("/api/map/snap")
@@ -502,9 +556,13 @@ def serial_disconnect():
 @app.post("/api/scenario/load")
 def load_sample_scenario():
     engine = get_routing_engine()
-    hazards = db.seed_sample_disaster_scenario(edge_snapper=engine.snap_edge)
+    hazards = db.seed_sample_disaster_scenario(
+        edge_snapper=engine.snap_edge,
+        region_id=_active_region_id,
+    )
     return {
         "loaded": True,
+        "region_id": _active_region_id,
         "hazards_count": len(hazards),
         "hazards": [_enrich_hazard(h, 0.12, 0.0) for h in hazards],
     }
@@ -512,11 +570,22 @@ def load_sample_scenario():
 
 @app.post("/api/scenario/reset")
 def reset_scenario():
-    db.reset_all_dynamic_data()
-    return {"reset": True}
+    db.reset_all_dynamic_data(region_id=_active_region_id)
+    return {"reset": True, "region_id": _active_region_id}
 
 
 @app.get("/api/experiments/benchmark")
-def run_benchmark(decay_lambda: float = Query(0.12, ge=0.0, le=5.0)):
+def run_benchmark(
+    decay_lambda: float = Query(0.12, ge=0.0, le=5.0),
+    multi_region: bool = Query(default=False),
+):
+    if multi_region:
+        engines = [
+            get_routing_engine(r["id"])
+            for r in config.list_regions()
+            if r["available"]
+        ]
+        return evaluation.run_multi_region_benchmark(engines=engines, decay_lambda=decay_lambda)
+
     engine = get_routing_engine()
     return evaluation.run_benchmark_suite(engine=engine, decay_lambda=decay_lambda)

@@ -25,20 +25,7 @@ import networkx as nx
 import numpy as np
 import osmnx as ox
 
-BASE_DIR = Path(__file__).resolve().parent.parent
-GRAPH_PATH = BASE_DIR / "data" / "wayanad_roads.graphml"
-
-# Wayanad reference towns (verified on the district road network)
-WAYANAD_TOWNS: List[Dict[str, Any]] = [
-    {"id": "kalpetta", "name": "Kalpetta", "lat": 11.6085, "lon": 76.0830, "role": "District HQ"},
-    {"id": "meppadi", "name": "Meppadi", "lat": 11.5553, "lon": 76.1350, "role": "Hill Zone Hub"},
-    {"id": "vythiri", "name": "Vythiri", "lat": 11.5517, "lon": 76.0403, "role": "Ghat Gateway"},
-    {"id": "sulthan_bathery", "name": "Sulthan Bathery", "lat": 11.6634, "lon": 76.2633, "role": "Eastern Hub"},
-    {"id": "mananthavady", "name": "Mananthavady", "lat": 11.8014, "lon": 76.0044, "role": "Northern Hub"},
-    {"id": "panamaram", "name": "Panamaram", "lat": 11.7375, "lon": 76.0772, "role": "River Basin"},
-    {"id": "ambalavayal", "name": "Ambalavayal", "lat": 11.6177, "lon": 76.2121, "role": "Agri Research Town"},
-    {"id": "pulpally", "name": "Pulpally", "lat": 11.7924, "lon": 76.1667, "role": "Border Panchayat"},
-]
+from .config import RegionProfile, get_region_profile
 
 SEVERITY_WEIGHTS: Dict[str, float] = {
     "critical": 1.00,
@@ -151,14 +138,20 @@ def compute_effective_influence(
     }
 
 
-class WayanadRoutingEngine:
-    """In-memory Wayanad road network engine with fast spatial snapping and routing."""
+class RoutingEngine:
+    """In-memory road network engine with fast spatial snapping and routing."""
 
-    def __init__(self, graph_path: Path = GRAPH_PATH) -> None:
-        if not graph_path.exists():
-            raise FileNotFoundError(f"Road graph not found at {graph_path}")
+    def __init__(
+        self,
+        region: Optional[RegionProfile] = None,
+        graph_path: Optional[Path] = None,
+    ) -> None:
+        self.region: RegionProfile = region or get_region_profile()
+        resolved_graph_path = graph_path or self.region.graphml_path
+        if not resolved_graph_path.exists():
+            raise FileNotFoundError(f"Road graph not found at {resolved_graph_path}")
 
-        self.graph: nx.MultiDiGraph = ox.load_graphml(graph_path)
+        self.graph: nx.MultiDiGraph = ox.load_graphml(resolved_graph_path)
 
         # Identify largest strongly connected component so snapping never strands routes
         s_comps = list(nx.strongly_connected_components(self.graph))
@@ -609,3 +602,7 @@ class WayanadRoutingEngine:
                 key=lambda x: x["proposed_distance_km"] if x["proposed_distance_km"] is not None else 1e9,
             ),
         }
+
+
+# Backward-compatible alias
+WayanadRoutingEngine = RoutingEngine
