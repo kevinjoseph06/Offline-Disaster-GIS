@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Offline Disaster GIS | Wayanad Decision Support</title>
+    <link rel="stylesheet" href="/static/vendor/leaflet/leaflet.css">
+    <link rel="stylesheet" href="/static/css/style.css">
+</head>
+<body>
+
+<div class="app">
+
+    <header class="header">
+        <div class="brand">
+            <div class="brand-mark">G</div>
+            <div>
+                <h1>Offline Disaster GIS</h1>
+                <p>Wayanad Edge Decision Support · Confidence &amp; Time-Aware Routing</p>
+            </div>
+        </div>
+
+        <div class="header-actions">
+            <div class="header-stats">
+                <span class="stat-pill">Roads: <strong id="hdr-roads">—</strong></span>
+                <span class="stat-pill hazard">Hazards: <strong id="hdr-hazards">0</strong></span>
+                <span class="stat-pill shelter">Open Shelters: <strong id="hdr-shelters">0</strong></span>
+                <span class="stat-pill lora">LoRa Pkts: <strong id="hdr-lora">0</strong></span>
+            </div>
+            <button id="btn-load-scenario" class="btn btn-primary btn-sm" title="Load Wayanad monsoon disaster demo scenario">
+                Load Demo Scenario
+            </button>
+            <button id="btn-reset-scenario" class="btn btn-ghost btn-sm" title="Clear hazards and telemetry logs">
+                Reset
+            </button>
+            <button id="btn-wifi-info" class="status-badge" title="View local Wi-Fi access URLs">
+                ● OFFLINE EDGE ACTIVE
+            </button>
+        </div>
+    </header>
+
+    <main class="workspace">
+
+        <aside class="sidebar">
+            <nav class="tab-bar" role="tablist">
+                <button class="tab-btn active" data-tab="route">Route</button>
+                <button class="tab-btn" data-tab="hazards">Hazards</button>
+                <button class="tab-btn" data-tab="shelters">Shelters</button>
+                <button class="tab-btn" data-tab="lora">LoRa</button>
+                <button class="tab-btn" data-tab="benchmark">Eval (O3)</button>
+            </nav>
+
+            <!-- TAB 1: ROUTE PLANNER -->
+            <section class="tab-panel active" id="tab-route">
+                <div class="panel-group">
+                    <div class="section-label">MAP INTERACTION MODE</div>
+                    <div class="mode-grid">
+                        <button class="mode-btn active" data-mode="inspect">Inspect</button>
+                        <button class="mode-btn" data-mode="start">Pick Start</button>
+                        <button class="mode-btn" data-mode="end">Pick Dest</button>
+                        <button class="mode-btn danger" data-mode="hazard">+ Hazard</button>
+                    </div>
+                </div>
+
+                <div class="panel-group">
+                    <div class="section-label">ORIGIN &amp; DESTINATION</div>
+                    <div class="field-row">
+                        <label for="select-start-town">Start Location</label>
+                        <select id="select-start-town"></select>
+                    </div>
+                    <div class="coord-hint" id="start-coord-label">11.6085, 76.0830</div>
+
+                    <div class="field-row">
+                        <label for="select-end-town">Destination</label>
+                        <select id="select-end-town"></select>
+                    </div>
+                    <div class="coord-hint" id="end-coord-label">11.5553, 76.1350</div>
+
+                    <div class="btn-row">
+                        <button id="btn-compare-routes" class="btn btn-primary full">Compare Routes (A vs B)</button>
+                        <button id="btn-nearest-shelter" class="btn btn-secondary full">Nearest Open Shelter</button>
+                    </div>
+                </div>
+
+                <div class="panel-group">
+                    <div class="section-label">RESEARCH MODEL: I = c · e<sup>-λΔt</sup></div>
+                    <div class="slider-row">
+                        <div class="slider-header">
+                            <span>Decay rate (λ / hr)</span>
+                            <strong id="val-lambda">0.12</strong>
+                        </div>
+                        <input type="range" id="slider-lambda" min="0.02" max="0.50" step="0.02" value="0.12">
+                    </div>
+
+                    <div class="slider-row">
+                        <div class="slider-header">
+                            <span>Simulate Time Elapsed (+Δt hrs)</span>
+                            <strong id="val-time-offset">+0 h</strong>
+                        </div>
+                        <input type="range" id="slider-time-offset" min="0" max="36" step="1" value="0">
+                    </div>
+                </div>
+
+                <div class="panel-group" id="route-results-panel">
+                    <div class="section-label">COMPARISON RESULTS</div>
+                    <div id="route-explanation" class="callout">
+                        Select Start &amp; Destination or load the demo scenario, then click <strong>Compare Routes</strong>.
+                    </div>
+
+                    <div class="compare-grid" id="compare-cards" style="display:none;">
+                        <div class="route-card binary">
+                            <div class="route-card-title">
+                                <span class="swatch dashed-orange"></span>
+                                Approach A · Binary
+                            </div>
+                            <div class="route-metrics" id="metrics-binary"></div>
+                        </div>
+
+                        <div class="route-card proposed">
+                            <div class="route-card-title">
+                                <span class="swatch solid-green"></span>
+                                Approach B · Proposed
+                            </div>
+                            <div class="route-metrics" id="metrics-proposed"></div>
+                        </div>
+                    </div>
+                </div>
+            </section>
+
+            <!-- TAB 2: HAZARDS -->
+            <section class="tab-panel" id="tab-hazards">
+                <div class="panel-group">
+                    <div class="section-label">REPORT ROAD HAZARD (OR CLICK MAP IN "+ HAZARD" MODE)</div>
+                    <form id="hazard-form" class="compact-form">
+                        <div class="two-col">
+                            <div class="field-row">
+                                <label for="hz-lat">Latitude</label>
+                                <input type="number" step="0.0001" id="hz-lat" value="11.5822" required>
+                            </div>
+                            <div class="field-row">
+                                <label for="hz-lon">Longitude</label>
+                                <input type="number" step="0.0001" id="hz-lon" value="76.1049" required>
+                            </div>
+                        </div>
+
+                        <div class="two-col">
+                            <div class="field-row">
+                                <label for="hz-type">Hazard Type</label>
+                                <select id="hz-type">
+                                    <option value="landslide">Landslide</option>
+                                    <option value="flood">Flooding</option>
+                                    <option value="bridge_collapse">Bridge Collapse</option>
+                                    <option value="fallen_tree">Fallen Tree</option>
+                                    <option value="road_damage">Road Damage</option>
+                                    <option value="debris">Debris</option>
+                                </select>
+                            </div>
+                            <div class="field-row">
+                                <label for="hz-severity">Severity</label>
+                                <select id="hz-severity">
+                                    <option value="critical">Critical</option>
+                                    <option value="high" selected>High</option>
+                                    <option value="medium">Medium</option>
+                                    <option value="low">Low</option>
+                                </select>
+                            </div>
+                        </div>
+
+                        <div class="two-col">
+                            <div class="field-row">
+                                <label for="hz-confidence">Confidence (c): <span id="hz-conf-val">0.85</span></label>
+                                <input type="range" id="hz-confidence" min="0.1" max="1.0" step="0.05" value="0.85">
+                            </div>
+                            <div class="field-row">
+                                <label for="hz-age">Report Age (hrs)</label>
+                                <input type="number" id="hz-age" min="0" max="120" step="0.5" value="0">
+                            </div>
+                        </div>
+
+                        <div class="field-row">
+                            <label for="hz-notes">Notes</label>
+                            <input type="text" id="hz-notes" placeholder="e.g., Mudflow across hill curve">
+                        </div>
+
+                        <label class="checkbox-row">
+                            <input type="checkbox" id="hz-blocked" checked>
+                            <span>Road reported blocked (used by Binary baseline)</span>
+                        </label>
+
+                        <button type="submit" class="btn btn-danger full">Submit Hazard Report</button>
+                    </form>
+                </div>
+
+                <div class="panel-group">
+                    <div class="section-label">ACTIVE HAZARDS (<span id="hazard-list-count">0</span>)</div>
+                    <div id="hazard-list" class="card-list"></div>
+                </div>
+            </section>
+
+            <!-- TAB 3: SHELTERS & RESOURCES -->
+            <section class="tab-panel" id="tab-shelters">
+                <div class="panel-group">
+                    <div class="section-label">RELIEF SHELTERS (<span id="shelter-list-count">0</span>)</div>
+                    <div id="shelter-list" class="card-list"></div>
+                </div>
+
+                <div class="panel-group">
+                    <div class="section-label">CRITICAL RESOURCES &amp; FACILITIES (<span id="resource-list-count">0</span>)</div>
+                    <div id="resource-list" class="card-list"></div>
+                </div>
+            </section>
+
+            <!-- TAB 4: LORA TELEMETRY -->
+            <section class="tab-panel" id="tab-lora">
+                <div class="panel-group">
+                    <div class="section-label">USB SERIAL GATEWAY (ESP32 + LORA)</div>
+                    <div id="serial-status-box" class="callout">Checking serial ports...</div>
+                    <div class="two-col" style="margin-top:8px;">
+                        <input type="text" id="serial-port-input" placeholder="COM3 or /dev/ttyUSB0">
+                        <button id="btn-serial-connect" class="btn btn-secondary">Connect Port</button>
+                    </div>
+                </div>
+
+                <div class="panel-group">
+                    <div class="section-label">COMPACT LORA FIELD PACKET SIMULATOR</div>
+                    <div class="preset-row">
+                        <button class="chip-btn" data-lora-preset="landslide">Landslide Pkt</button>
+                        <button class="chip-btn" data-lora-preset="rumor">Uncertain Rumor</button>
+                        <button class="chip-btn" data-lora-preset="shelter">Shelter Full Pkt</button>
+                    </div>
+                    <form id="lora-form" class="compact-form">
+                        <div class="field-row">
+                            <label for="lora-payload">Compact ASCII Payload (<span id="lora-byte-count">0</span> bytes)</label>
+                            <input type="text" id="lora-payload" value="H|LORA-01|11.5822,76.1049|LS|C|0.92|1|Mudslide" required>
+                        </div>
+                        <div class="two-col">
+                            <div class="field-row">
+                                <label for="lora-rssi">RSSI (dBm)</label>
+                                <input type="number" id="lora-rssi" value="-86">
+                            </div>
+                            <div class="field-row">
+                                <label for="lora-snr">SNR (dB)</label>
+                                <input type="number" step="0.5" id="lora-snr" value="7.5">
+                            </div>
+                        </div>
+                        <button type="submit" class="btn btn-primary full">Transmit LoRa Packet</button>
+                    </form>
+                </div>
+
+                <div class="panel-group">
+                    <div class="section-label">RECEIVED TELEMETRY LOG</div>
+                    <div id="lora-feed-list" class="card-list"></div>
+                </div>
+            </section>
+
+            <!-- TAB 5: EVALUATION (O3) -->
+            <section class="tab-panel" id="tab-benchmark">
+                <div class="panel-group">
+                    <div class="section-label">OBJECTIVE O3 COMPARATIVE BENCHMARK</div>
+                    <p class="muted-text">
+                        Runs 5 standardized Wayanad disaster scenarios (fresh blockage, stale 18h report,
+                        low-confidence rumor, bridge collapse safety floor, multi-hazard corridor) on the real
+                        15,692-node road graph.
+                    </p>
+                    <div class="btn-row">
+                        <button id="btn-run-benchmark" class="btn btn-primary full">Run O3 Benchmark</button>
+                        <button id="btn-export-benchmark" class="btn btn-secondary full" disabled>Export JSON</button>
+                    </div>
+                </div>
+
+                <div class="panel-group" id="benchmark-output">
+                    <div class="callout">Click <strong>Run O3 Benchmark</strong> to measure routing performance and accuracy.</div>
+                </div>
+            </section>
+        </aside>
+
+        <section class="map-container">
+            <div id="loading" class="loading">Loading Wayanad offline GIS dataset...</div>
+
+            <div class="layer-toolbar">
+                <label><input type="checkbox" id="toggle-roads" checked> Roads</label>
+                <label><input type="checkbox" id="toggle-boundary" checked> Boundary</label>
+                <label><input type="checkbox" id="toggle-towns" checked> Towns</label>
+                <label><input type="checkbox" id="toggle-shelters" checked> Shelters</label>
+                <label><input type="checkbox" id="toggle-resources" checked> Resources</label>
+                <label><input type="checkbox" id="toggle-hazards" checked> Hazards</label>
+            </div>
+
+            <div id="map"></div>
+
+            <div class="map-legend-floating">
+                <div><span class="swatch solid-green"></span> Proposed Safe Route (B)</div>
+                <div><span class="swatch dashed-orange"></span> Binary Route (A)</div>
+                <div><span class="dot red"></span> Hazard (size ~ I)</div>
+                <div><span class="dot blue"></span> Shelter</div>
+                <div><span class="dot purple"></span> Hospital / Depot</div>
+            </div>
+        </section>
+
+    </main>
+
+</div>
+
+<!-- Wi-Fi Access Modal -->
+<div id="wifi-modal" class="modal" style="display:none;">
+    <div class="modal-card">
+        <div class="modal-header">
+            <h3>Local Wi-Fi Access (Zero Internet)</h3>
+            <button id="btn-close-wifi" class="btn btn-ghost btn-sm">✕</button>
+        </div>
+        <p class="muted-text">Connect phones or tablets to the same hotspot/Wi-Fi and open any local URL below:</p>
+        <div id="wifi-url-list" class="wifi-urls"></div>
+    </div>
+</div>
+
+<script src="/static/vendor/leaflet/leaflet.js"></script>
+<script src="/static/js/app.js"></script>
+</body>
+</html>

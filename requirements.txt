@@ -1,2 +1,8 @@
 fastapi
 uvicorn[standard]
+geopandas
+osmnx
+networkx
+numpy
+shapely
+pyserial

@@ -25,3 +25,10 @@ Thumbs.db
 
 # Local API and download cache
 cache/
+
+# Node dependencies (Leaflet is vendored in frontend/static/vendor/leaflet)
+node_modules/
+
+# Runtime SQLite databases
+data/*.db
+data/*.db-journal
