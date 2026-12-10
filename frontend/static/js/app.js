@@ -744,17 +744,17 @@ function updateLoraByteCounter() {
 loraPayloadInput.addEventListener("input", updateLoraByteCounter);
 updateLoraByteCounter();
 
-let loraSimSeq = 101;
+let loraSimSeq = 1;
 document.querySelectorAll("[data-lora-preset]").forEach((btn) => {
     btn.addEventListener("click", () => {
         loraSimSeq += 1;
         const p = btn.dataset.loraPreset;
         if (p === "landslide") {
-            loraPayloadInput.value = `H|LORA-01|${loraSimSeq}|11.5822,76.1049|LS|C|0.92|1|Mudslide`;
+            loraPayloadInput.value = `H|SIM-01|${loraSimSeq}|11.5822,76.1049|LS|C|0.92|1|Mudslide`;
         } else if (p === "rumor") {
-            loraPayloadInput.value = `H|LORA-04|${loraSimSeq}|11.5885,76.0967|FL|M|0.30|1|Unverified`;
+            loraPayloadInput.value = `H|SIM-04|${loraSimSeq}|11.5885,76.0967|FL|M|0.30|1|Unverified`;
         } else if (p === "shelter") {
-            loraPayloadInput.value = `S|LORA-02|${loraSimSeq}|SH-MEP-02|275/280|N|LAL`;
+            loraPayloadInput.value = `S|SIM-02|${loraSimSeq}|SH-MEP-02|275/280|N|LAL`;
         }
         updateLoraByteCounter();
     });

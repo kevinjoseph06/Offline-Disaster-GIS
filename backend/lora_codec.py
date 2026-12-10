@@ -1,27 +1,27 @@
 """
-Compact LoRa packet codec and ingestion pipeline with sequence-based duplicate detection.
+Compact LoRa packet codec and ingestion pipeline with boot-epoch & sequence-reset aware deduplication.
 
 Designed for low-bandwidth LoRa SF10-SF12 payloads (< 64 bytes typical):
 
-1. Hazard report (sequence-numbered or legacy):
-   H|<node_id>|<seq>|<lat>,<lon>|<type_code>|<sev_code>|<conf>|<blocked>[|<note>]
-   Example (49 bytes):
-   H|N01|103|11.5822,76.1049|LS|C|0.90|1|Mudslide
+1. Hazard report (supports optional `<seq>` or `<boot_epoch>:<seq>`):
+   H|<node_id>|<epoch>:<seq>|<lat>,<lon>|<type_code>|<sev_code>|<conf>|<blocked>[|<note>]
+   Example (51 bytes):
+   H|LORA-01|2:1|11.5822,76.1049|LS|C|0.92|1|Mudslide
 
-   Legacy format (without <seq>) is also accepted and deduplicated via payload hash.
+   Also accepts plain integer `<seq>` (e.g. `H|SIM-01|1|...`) and legacy seq-less format.
    Type codes: LS=landslide, FL=flood, BC=bridge_collapse, FT=fallen_tree, RD=road_damage, DB=debris
    Severity codes: C=critical, H=high, M=medium, L=low
 
 2. Clear hazard:
-   C|<node_id>[|<seq>]|<hazard_id>
+   C|<node_id>[|<epoch>:<seq> or <seq>]|<hazard_id>
 
 3. Shelter status update:
-   S|<node_id>[|<seq>]|<shelter_id>|<occ>/<cap>|<status_code>|<food><water><med>
+   S|<node_id>[|<epoch>:<seq> or <seq>]|<shelter_id>|<occ>/<cap>|<status_code>|<food><water><med>
    Status codes: O=open, N=near_full, F=full, X=closed
    Supply codes (single char): A=adequate, L=low, C=critical
 
 4. Resource status update:
-   R|<node_id>[|<seq>]|<resource_id>|<status_code>|<summary>
+   R|<node_id>[|<epoch>:<seq> or <seq>]|<resource_id>|<status_code>|<summary>
    Status codes: O=operational, L=limited, U=unavailable
 """
 
@@ -30,9 +30,12 @@ from __future__ import annotations
 import hashlib
 import time
 import uuid
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Tuple
 
 from . import db
+
+# If a plain seq drops by at least this much below the last applied seq, treat as node reboot.
+SEQ_RESET_DROP_THRESHOLD = 5
 
 HAZARD_CODE_TO_NAME = {
     "LS": "landslide",
@@ -72,8 +75,15 @@ RESOURCE_STATUS_CODE = {
 }
 
 
-def _is_int_token(token: str) -> bool:
-    return token.isdigit()
+def _parse_seq_token(token: str) -> Optional[Tuple[Optional[int], int]]:
+    """Parse '<seq>' or '<boot_epoch>:<seq>' into (boot_epoch, seq), or None if not a seq token."""
+    if token.isdigit():
+        return None, int(token)
+    if ":" in token:
+        epoch_s, seq_s = token.split(":", 1)
+        if epoch_s.isdigit() and seq_s.isdigit():
+            return int(epoch_s), int(seq_s)
+    return None
 
 
 def encode_hazard_packet(
@@ -86,24 +96,36 @@ def encode_hazard_packet(
     is_blocked: bool = True,
     note: str = "",
     seq: Optional[int] = None,
+    boot_epoch: Optional[int] = None,
 ) -> str:
     tcode = HAZARD_NAME_TO_CODE.get(hazard_type.lower(), hazard_type[:2].upper())
     scode = SEV_NAME_TO_CODE.get(severity.lower(), severity[:1].upper())
     blk = "1" if is_blocked else "0"
-    if seq is not None:
-        base = f"H|{node_id}|{int(seq)}|{lat:.4f},{lon:.4f}|{tcode}|{scode}|{confidence:.2f}|{blk}"
+    if seq is not None and boot_epoch is not None:
+        seq_part = f"|{int(boot_epoch)}:{int(seq)}"
+    elif seq is not None:
+        seq_part = f"|{int(seq)}"
     else:
-        base = f"H|{node_id}|{lat:.4f},{lon:.4f}|{tcode}|{scode}|{confidence:.2f}|{blk}"
+        seq_part = ""
+    base = f"H|{node_id}{seq_part}|{lat:.4f},{lon:.4f}|{tcode}|{scode}|{confidence:.2f}|{blk}"
     if note:
         clean_note = note.replace("|", " ").strip()[:20]
         return f"{base}|{clean_note}"
     return base
 
 
-def _compute_dedup_key(node_id: str, msg_type: str, seq: Optional[int], raw_payload: str) -> str:
-    if seq is not None:
-        return f"{node_id}:SEQ:{seq}"
+def _compute_dedup_key(
+    node_id: str,
+    msg_type: str,
+    boot_epoch: Optional[int],
+    seq: Optional[int],
+    raw_payload: str,
+) -> str:
     digest = hashlib.sha256(raw_payload.strip().encode("utf-8")).hexdigest()[:12]
+    if boot_epoch is not None and seq is not None:
+        return f"{node_id}:E{boot_epoch}:S{seq}"
+    if seq is not None:
+        return f"{node_id}:SEQ:{seq}:{digest}"
     return f"{node_id}:{msg_type}:{digest}"
 
 
@@ -119,14 +141,17 @@ def parse_compact_packet(raw_payload: str) -> Dict[str, Any]:
     if msg_type == "H":
         if len(parts) < 7:
             raise ValueError(
-                "Hazard packet requires at least 7 fields: H|node|[seq|]lat,lon|type|sev|conf|blocked"
+                "Hazard packet requires at least 7 fields: H|node|[epoch:seq|]lat,lon|type|sev|conf|blocked"
             )
         node_id = parts[1]
+        boot_epoch: Optional[int] = None
         seq: Optional[int] = None
         offset = 0
-        if "," not in parts[2] and _is_int_token(parts[2]):
-            seq = int(parts[2])
-            offset = 1
+        if "," not in parts[2]:
+            parsed_seq = _parse_seq_token(parts[2])
+            if parsed_seq is not None:
+                boot_epoch, seq = parsed_seq
+                offset = 1
         if len(parts) < 7 + offset:
             raise ValueError("Sequence-numbered hazard packet requires 8+ fields.")
         lat_str, lon_str = parts[2 + offset].split(",")
@@ -139,6 +164,7 @@ def parse_compact_packet(raw_payload: str) -> Dict[str, Any]:
         return {
             "message_type": "HAZARD",
             "node_id": node_id,
+            "boot_epoch": boot_epoch,
             "seq": seq,
             "lat": lat,
             "lon": lon,
@@ -151,21 +177,24 @@ def parse_compact_packet(raw_payload: str) -> Dict[str, Any]:
 
     if msg_type == "C":
         if len(parts) < 3:
-            raise ValueError("Clear packet requires 3+ fields: C|node|[seq|]hazard_id")
-        seq = int(parts[2]) if len(parts) >= 4 and _is_int_token(parts[2]) else None
-        offset = 1 if seq is not None else 0
+            raise ValueError("Clear packet requires 3+ fields: C|node|[epoch:seq|]hazard_id")
+        parsed_seq = _parse_seq_token(parts[2]) if len(parts) >= 4 else None
+        boot_epoch, seq = parsed_seq if parsed_seq is not None else (None, None)
+        offset = 1 if parsed_seq is not None else 0
         return {
             "message_type": "CLEAR",
             "node_id": parts[1],
+            "boot_epoch": boot_epoch,
             "seq": seq,
             "hazard_id": parts[2 + offset],
         }
 
     if msg_type == "S":
         if len(parts) < 5:
-            raise ValueError("Shelter packet requires 5+ fields: S|node|[seq|]shelter_id|occ/cap|status[|FWM]")
-        seq = int(parts[2]) if len(parts) >= 6 and _is_int_token(parts[2]) else None
-        offset = 1 if seq is not None else 0
+            raise ValueError("Shelter packet requires 5+ fields: S|node|[epoch:seq|]shelter_id|occ/cap|status[|FWM]")
+        parsed_seq = _parse_seq_token(parts[2]) if len(parts) >= 6 else None
+        boot_epoch, seq = parsed_seq if parsed_seq is not None else (None, None)
+        offset = 1 if parsed_seq is not None else 0
         occ_str, cap_str = parts[3 + offset].split("/")
         supplies = (
             parts[5 + offset].upper()
@@ -175,6 +204,7 @@ def parse_compact_packet(raw_payload: str) -> Dict[str, Any]:
         return {
             "message_type": "SHELTER",
             "node_id": parts[1],
+            "boot_epoch": boot_epoch,
             "seq": seq,
             "shelter_id": parts[2 + offset],
             "occupancy": int(occ_str),
@@ -187,12 +217,14 @@ def parse_compact_packet(raw_payload: str) -> Dict[str, Any]:
 
     if msg_type == "R":
         if len(parts) < 4:
-            raise ValueError("Resource packet requires 4+ fields: R|node|[seq|]resource_id|status[|summary]")
-        seq = int(parts[2]) if len(parts) >= 5 and _is_int_token(parts[2]) else None
-        offset = 1 if seq is not None else 0
+            raise ValueError("Resource packet requires 4+ fields: R|node|[epoch:seq|]resource_id|status[|summary]")
+        parsed_seq = _parse_seq_token(parts[2]) if len(parts) >= 5 else None
+        boot_epoch, seq = parsed_seq if parsed_seq is not None else (None, None)
+        offset = 1 if parsed_seq is not None else 0
         return {
             "message_type": "RESOURCE",
             "node_id": parts[1],
+            "boot_epoch": boot_epoch,
             "seq": seq,
             "resource_id": parts[2 + offset],
             "status": RESOURCE_STATUS_CODE.get(parts[3 + offset].upper(), parts[3 + offset].lower()),
@@ -200,6 +232,48 @@ def parse_compact_packet(raw_payload: str) -> Dict[str, Any]:
         }
 
     raise ValueError(f"Unsupported LoRa packet prefix '{msg_type}'. Expected H, C, S, or R.")
+
+
+def _evaluate_duplicate_or_reboot(
+    node_id: str,
+    boot_epoch: Optional[int],
+    seq: Optional[int],
+    dedup_key: str,
+) -> tuple[bool, bool]:
+    """
+    Determine (is_duplicate, reboot_detected) for an incoming packet.
+
+    Handles:
+    1. Explicit boot_epoch (<epoch>:<seq>): higher epoch resets sequence tracking.
+    2. Plain seq without boot_epoch: if seq drops far below the most recently applied
+       seq (>= SEQ_RESET_DROP_THRESHOLD), accept as a node reboot / sequence reset.
+    3. Recent identical payload / seq replay within window: rejected as duplicate.
+    """
+    last_pkt = db.get_last_applied_packet_for_node(node_id)
+
+    if seq is not None and last_pkt is not None:
+        last_seq = int(last_pkt["seq"])
+        last_epoch = last_pkt.get("boot_epoch")
+
+        if boot_epoch is not None and last_epoch is not None:
+            if boot_epoch > int(last_epoch):
+                return False, True
+            if boot_epoch < int(last_epoch):
+                return True, False
+            if seq <= last_seq:
+                return True, False
+            return False, False
+
+        # Plain integer seq (or transition to/from boot_epoch)
+        if seq <= last_seq:
+            if (last_seq - seq) >= SEQ_RESET_DROP_THRESHOLD:
+                return False, True
+            return True, False
+
+    if db.is_duplicate_packet(dedup_key):
+        return True, False
+
+    return False, False
 
 
 def ingest_packet(
@@ -210,24 +284,26 @@ def ingest_packet(
     latency_ms: float = 145.0,
 ) -> Dict[str, Any]:
     """
-    Decode a compact LoRa packet, deduplicate by (node_id, seq) or content hash,
+    Decode a compact LoRa packet, deduplicate while handling node reboots/seq resets,
     apply its state change to SQLite if new, and log telemetry.
     """
     t0 = time.perf_counter()
     parsed = parse_compact_packet(raw_payload)
     msg_type = parsed["message_type"]
     node_id = parsed["node_id"]
+    boot_epoch = parsed.get("boot_epoch")
     seq = parsed.get("seq")
-    dedup_key = _compute_dedup_key(node_id, msg_type, seq, raw_payload)
+    dedup_key = _compute_dedup_key(node_id, msg_type, boot_epoch, seq, raw_payload)
 
-    is_dup = db.is_duplicate_packet(dedup_key)
-    if not is_dup and seq is not None:
-        last_seq = db.get_last_seq_for_node(node_id)
-        if last_seq is not None and seq <= last_seq:
-            is_dup = True
+    is_dup, reboot_detected = _evaluate_duplicate_or_reboot(
+        node_id=node_id,
+        boot_epoch=boot_epoch,
+        seq=seq,
+        dedup_key=dedup_key,
+    )
 
     applied_entity: Any = None
-    delivery_status = "duplicate_ignored" if is_dup else "applied"
+    delivery_status = "duplicate_ignored" if is_dup else ("applied_reboot_reset" if reboot_detected else "applied")
 
     if not is_dup:
         if msg_type == "HAZARD":
@@ -283,6 +359,7 @@ def ingest_packet(
         {
             "packet_id": f"LORA-{uuid.uuid4().hex[:6].upper()}",
             "source_node": node_id,
+            "boot_epoch": boot_epoch,
             "seq": seq,
             "dedup_key": dedup_key,
             "rssi": rssi,
@@ -299,6 +376,7 @@ def ingest_packet(
     return {
         "ok": True,
         "duplicate": is_dup,
+        "reboot_detected": reboot_detected,
         "packet": packet_log,
         "parsed": parsed,
         "applied_entity": applied_entity,

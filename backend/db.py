@@ -102,6 +102,7 @@ def init_db(seed_defaults: bool = True, region_id: Optional[str] = None) -> None
                 id TEXT PRIMARY KEY,
                 packet_id TEXT NOT NULL,
                 source_node TEXT NOT NULL,
+                boot_epoch INTEGER,
                 seq INTEGER,
                 dedup_key TEXT,
                 rssi INTEGER DEFAULT -85,
@@ -116,8 +117,10 @@ def init_db(seed_defaults: bool = True, region_id: Optional[str] = None) -> None
             );
             """
         )
-        # Safe forward-migration for pre-existing databases lacking seq / dedup_key
+        # Safe forward-migration for pre-existing databases lacking boot_epoch / seq / dedup_key
         cols = {row[1] for row in conn.execute("PRAGMA table_info(field_updates)").fetchall()}
+        if "boot_epoch" not in cols:
+            conn.execute("ALTER TABLE field_updates ADD COLUMN boot_epoch INTEGER")
         if "seq" not in cols:
             conn.execute("ALTER TABLE field_updates ADD COLUMN seq INTEGER")
         if "dedup_key" not in cols:
@@ -391,19 +394,25 @@ def is_duplicate_packet(dedup_key: str, window_seconds: int = 300) -> bool:
     return row is not None
 
 
-def get_last_seq_for_node(source_node: str) -> Optional[int]:
-    """Return the highest applied sequence number seen from source_node, or None."""
+def get_last_applied_packet_for_node(source_node: str) -> Optional[Dict[str, Any]]:
+    """Return the most recently applied (boot_epoch, seq) for source_node, or None."""
     with get_conn() as conn:
         row = conn.execute(
             """
-            SELECT MAX(seq) AS max_seq FROM field_updates
+            SELECT boot_epoch, seq, dedup_key, received_at FROM field_updates
             WHERE source_node = ? AND seq IS NOT NULL AND delivery_status != 'duplicate_ignored'
+            ORDER BY rowid DESC
+            LIMIT 1
             """,
             (source_node,),
         ).fetchone()
-    if row and row["max_seq"] is not None:
-        return int(row["max_seq"])
-    return None
+    return dict(row) if row else None
+
+
+def get_last_seq_for_node(source_node: str) -> Optional[int]:
+    """Return the most recent applied sequence number seen from source_node, or None."""
+    last = get_last_applied_packet_for_node(source_node)
+    return int(last["seq"]) if last and last["seq"] is not None else None
 
 
 def log_field_update(entry: Dict[str, Any]) -> Dict[str, Any]:
@@ -416,15 +425,16 @@ def log_field_update(entry: Dict[str, Any]) -> Dict[str, Any]:
         conn.execute(
             """
             INSERT INTO field_updates (
-                id, packet_id, source_node, seq, dedup_key, rssi, snr, message_type,
+                id, packet_id, source_node, boot_epoch, seq, dedup_key, rssi, snr, message_type,
                 raw_payload, payload_bytes, parsed_json, delivery_status,
                 latency_ms, received_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 rec_id,
                 entry.get("packet_id", rec_id),
-                entry.get("source_node", "LORA-01"),
+                entry.get("source_node", "SIM-01"),
+                entry.get("boot_epoch"),
                 entry.get("seq"),
                 entry.get("dedup_key"),
                 int(entry.get("rssi", -86)),
@@ -509,7 +519,7 @@ def seed_sample_disaster_scenario(edge_snapper, region_id: Optional[str] = None)
                 "confidence": 0.92,
                 "is_blocked": 1,
                 "source": "lora",
-                "node_id": "LORA-01",
+                "node_id": "SIM-01",
                 "notes": f"Confirmed blockage along {label}",
                 "reported_at": utc_now_iso(offset_hours=-0.3),
             }

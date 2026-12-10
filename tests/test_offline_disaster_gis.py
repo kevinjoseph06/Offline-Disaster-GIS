@@ -246,12 +246,58 @@ class TestOfflineDisasterGIS(unittest.TestCase):
         self.assertIsNone(second["applied_entity"])
         self.assertEqual(len(db.list_hazards()), 1)
 
-        # Lower sequence number from same node must also be ignored
+        # Lower sequence number (small delta < threshold) from same node must be ignored
         stale_seq = "H|LORA-07|49|11.6085,76.0830|FL|H|0.80|1|StaleSeq"
         third = lora_codec.ingest_packet(stale_seq, edge_snapper=self.engine.snap_edge)
         self.assertTrue(third["duplicate"])
         self.assertEqual(third["packet"]["delivery_status"], "duplicate_ignored")
         self.assertEqual(len(db.list_hazards()), 1)
+
+    def test_node_reboot_seq_reset_and_boot_epoch(self) -> None:
+        # 1. Plain seq reboot: node at seq=50 reboots and restarts at seq=1, then seq=2
+        r1 = lora_codec.ingest_packet(
+            "H|LORA-08|50|11.5822,76.1049|LS|C|0.90|1|PreReboot",
+            edge_snapper=self.engine.snap_edge,
+        )
+        self.assertFalse(r1["duplicate"])
+
+        r_reboot = lora_codec.ingest_packet(
+            "H|LORA-08|1|11.5885,76.0967|FL|H|0.85|1|PostReboot1",
+            edge_snapper=self.engine.snap_edge,
+        )
+        self.assertFalse(r_reboot["duplicate"])
+        self.assertTrue(r_reboot["reboot_detected"])
+        self.assertEqual(r_reboot["packet"]["delivery_status"], "applied_reboot_reset")
+
+        # Subsequent seq=2 after reboot must be accepted against the new seq=1 baseline
+        r_after = lora_codec.ingest_packet(
+            "H|LORA-08|2|11.6085,76.0830|DB|M|0.70|1|PostReboot2",
+            edge_snapper=self.engine.snap_edge,
+        )
+        self.assertFalse(r_after["duplicate"])
+        self.assertEqual(r_after["packet"]["delivery_status"], "applied")
+
+        # 2. Boot-epoch reboot: epoch 1 seq 2 -> reboot to epoch 2 seq 1 (even after short run)
+        e1 = lora_codec.ingest_packet(
+            "H|LORA-09|1:2|11.5822,76.1049|LS|C|0.90|1|Epoch1",
+            edge_snapper=self.engine.snap_edge,
+        )
+        self.assertFalse(e1["duplicate"])
+
+        e2 = lora_codec.ingest_packet(
+            "H|LORA-09|2:1|11.5885,76.0967|FL|H|0.85|1|Epoch2",
+            edge_snapper=self.engine.snap_edge,
+        )
+        self.assertFalse(e2["duplicate"])
+        self.assertTrue(e2["reboot_detected"])
+
+        # Late packet from old boot epoch 1 must be ignored
+        stale_epoch = lora_codec.ingest_packet(
+            "H|LORA-09|1:3|11.6085,76.0830|DB|M|0.60|1|OldEpoch",
+            edge_snapper=self.engine.snap_edge,
+        )
+        self.assertTrue(stale_epoch["duplicate"])
+        self.assertEqual(stale_epoch["packet"]["delivery_status"], "duplicate_ignored")
 
     def test_lora_latency_budget(self) -> None:
         latencies_ms = []
