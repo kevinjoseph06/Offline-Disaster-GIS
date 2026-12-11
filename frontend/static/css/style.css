@@ -377,6 +377,10 @@ input[type="range"] {
     background: #10b981;
 }
 
+.swatch.solid-grey {
+    background: #334155;
+}
+
 .swatch.dashed-orange {
     border-top: 3px dashed #f59e0b;
     height: 0;

@@ -231,9 +231,9 @@ async function loadStaticGis(activeRegion = null) {
             const hw = feature.properties.highway;
             const major = ["motorway", "trunk", "primary", "secondary"].includes(hw);
             return {
-                color: major ? "#059669" : "#64748b",
-                weight: major ? 2.0 : 0.9,
-                opacity: major ? 0.9 : 0.55,
+                color: major ? "#334155" : "#64748b",
+                weight: major ? 2.3 : 1.0,
+                opacity: major ? 0.95 : 0.72,
             };
         },
         onEachFeature(feature, layer) {

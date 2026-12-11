@@ -125,8 +125,8 @@ def render_local_tiles(region_id: str, min_zoom: int, max_zoom: int) -> int:
             boundary_rings.append((coords[:, 0], coords[:, 1]))
 
     bg_color = np.array([236, 241, 245], dtype=np.uint8)
-    minor_color = (148, 163, 184)
-    major_color = (16, 130, 95)
+    minor_color = (100, 116, 139)
+    major_color = (51, 65, 85)
     boundary_color = (217, 119, 6)
 
     count = 0
